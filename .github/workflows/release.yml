@@ -1,0 +1,46 @@
+# Push a tag like v1.2.3 (annotated; its message becomes the release notes) and this builds
+# DesktopIconKeeper.exe with the .NET Framework compiler that ships with Windows and publishes it,
+# with its SHA-256, as a GitHub release. The app's "Check for updates" reads the latest release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the version in the source
+        shell: pwsh
+        run: |
+          $m = Select-String -Path DesktopIconKeeper.cs -Pattern 'const string Version = "([^"]+)"'
+          if (-not $m) { throw 'no Version constant in DesktopIconKeeper.cs' }
+          $v = $m.Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:TAG) { throw "tag $env:TAG does not match Version $v in DesktopIconKeeper.cs" }
+
+      - name: Build
+        shell: powershell
+        run: ./build.ps1
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash bin/DesktopIconKeeper.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path bin/DesktopIconKeeper.exe.sha256 -Value "$h  DesktopIconKeeper.exe" -Encoding ascii
+          Get-Content bin/DesktopIconKeeper.exe.sha256
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:TAG bin/DesktopIconKeeper.exe bin/DesktopIconKeeper.exe.sha256 `
+            --title "DesktopIconKeeper $env:TAG" --notes-from-tag --verify-tag
