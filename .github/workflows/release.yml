@@ -16,7 +16,12 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+
+      # checkout leaves the tag without its annotation, which holds the release notes
+      - name: Fetch the annotated tag
+        shell: pwsh
+        run: git fetch --force origin "refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
 
       - name: Check the tag matches the version in the source
         shell: pwsh
