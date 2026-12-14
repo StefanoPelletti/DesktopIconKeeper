@@ -50,7 +50,7 @@ using Microsoft.Win32;
 static class Program
 {
     // Bump for every release; the release tag must be "v" + this (the release workflow checks it).
-    public const string Version = "1.0.1";
+    public const string Version = "1.0.2";
     public const string Repo = "StefanoPelletti/DesktopIconKeeper";
     public const string Title = "Desktop icons";
 
@@ -997,7 +997,9 @@ static class Transfer
         using (var d = DesktopView.Open())
         {
             if (d == null) throw new InvalidOperationException("desktop not available");
-            res.Moved = d.Apply(merged);
+            // Place by the imported entries only: this PC's other icons then count as "not in the
+            // layout" and step aside when they stand in an imported cell (the import wins).
+            res.Moved = d.Apply(imported);
             res.Waiting = d.CountMissing(imported);
             res.Parked = DesktopView.ParkedCount;
         }
@@ -1235,9 +1237,33 @@ sealed class DesktopView : IDisposable
         finally { Free(pidls); }
     }
 
+    static long Key(Pt c) { return ((long)c.X << 32) | (uint)c.Y; }
+
+    // The free cell (on screen, not in `taken`) nearest to `want`; false if the screens are full.
+    bool NearestFree(Pt want, HashSet<long> taken, out Pt best)
+    {
+        best = want;
+        long bestD = long.MaxValue;
+        for (int r = 0; r < 200 && bestD == long.MaxValue; r++)        // rings around the wanted cell
+            for (int dx = -r; dx <= r; dx++)
+                for (int dy = -r; dy <= r; dy++)
+                {
+                    if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                    var c = new Pt(want.X + dx, want.Y + dy);
+                    if (!Fits(c) || taken.Contains(Key(c))) continue;
+                    long dd = (long)dx * dx + (long)dy * dy;
+                    if (dd < bestD) { bestD = dd; best = c; }
+                }
+        return bestD != long.MaxValue;
+    }
+
     // Moves icons that have a cell in the layout and are elsewhere; returns how many moved.
-    // With `only`, just those icons (by their current name) are considered. A cell that is off
-    // these screens is replaced by the nearest free cell that fits (the icon is "parked").
+    // With `only`, just those icons (by their current name) are considered. Collisions are
+    // resolved here rather than left to Explorer (which shoves icons around unpredictably):
+    // - a cell off these screens -> nearest free cell that fits (the icon is "parked");
+    // - a cell held by an icon that is not in the layout -> that icon steps aside to the nearest free cell;
+    // - a cell already claimed by another icon of the layout, or held by one that is not being
+    //   moved -> nearest free cell (not parked: the layout itself had the conflict).
     public int Apply(Dictionary<string, Pt> layout, ICollection<string> only = null)
     {
         var pidls = Pidls();
@@ -1249,43 +1275,62 @@ sealed class DesktopView : IDisposable
             var moving = new List<string>();
             foreach (var kv in pidls)
                 if ((onlySet == null || onlySet.Contains(kv.Key)) && wanted.ContainsKey(kv.Key)) moving.Add(kv.Key);
+            var movingSet = new HashSet<string>(moving, StringComparer.OrdinalIgnoreCase);
 
-            // Cells taken: where the moving icons go, and where the others are now.
+            // Icons staying put: those of the layout hold their cell; the others may step aside.
             var taken = new HashSet<long>();
-            Func<Pt, long> key = delegate(Pt c) { return ((long)c.X << 32) | (uint)c.Y; };
+            var strays = new Dictionary<long, List<string>>(); // cell -> icons not in the layout
+            var strayCell = new Dictionary<string, Pt>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in pidls)
             {
-                if (moving.Contains(kv.Key)) continue;
+                if (movingSet.Contains(kv.Key)) continue;
                 Native.POINT q;
-                if (view.GetItemPosition(kv.Value, out q) == 0) taken.Add(key(ToCell(q)));
+                if (view.GetItemPosition(kv.Value, out q) != 0) continue;
+                Pt c = ToCell(q);
+                if (wanted.ContainsKey(kv.Key)) { taken.Add(Key(c)); continue; }
+                List<string> l;
+                if (!strays.TryGetValue(Key(c), out l)) strays[Key(c)] = l = new List<string>();
+                l.Add(kv.Key);
+                strayCell[kv.Key] = c;
             }
+
             var target = new Dictionary<string, Pt>(StringComparer.OrdinalIgnoreCase);
-            var homeless = new List<string>();
+            var homeless = new List<string>(); // cell off these screens
+            var bumped = new List<string>();   // cell claimed by another layout icon
+            var evicted = new List<string>();  // strays standing in a wanted cell
             foreach (var name in moving)
             {
                 Pt c = wanted[name];
-                if (Fits(c) && !taken.Contains(key(c))) { target[name] = c; taken.Add(key(c)); }
-                else if (Fits(c)) target[name] = c; // cell is fine, just occupied: put it there anyway
-                else homeless.Add(name);
+                if (!Fits(c)) { homeless.Add(name); continue; }
+                if (taken.Contains(Key(c))) { bumped.Add(name); continue; }
+                target[name] = c;
+                taken.Add(Key(c));
+                List<string> l;
+                if (strays.TryGetValue(Key(c), out l)) { evicted.AddRange(l); strays.Remove(Key(c)); }
             }
+            foreach (var cell in strays.Keys) taken.Add(cell); // strays not in the way keep their cell
+
             foreach (var name in homeless)
             {
-                Pt want = wanted[name], best = want;
-                long bestD = long.MaxValue;
-                for (int r = 0; r < 200 && bestD == long.MaxValue; r++)        // rings around the wanted cell
-                    for (int dx = -r; dx <= r; dx++)
-                        for (int dy = -r; dy <= r; dy++)
-                        {
-                            if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
-                            var c = new Pt(want.X + dx, want.Y + dy);
-                            if (!Fits(c) || taken.Contains(key(c))) continue;
-                            long dd = (long)dx * dx + (long)dy * dy;
-                            if (dd < bestD) { bestD = dd; best = c; }
-                        }
-                if (bestD == long.MaxValue) continue; // screens are full
-                target[name] = best; taken.Add(key(best));
-                parked[name] = new[] { best, want };
+                Pt best;
+                if (!NearestFree(wanted[name], taken, out best)) continue; // screens are full
+                target[name] = best; taken.Add(Key(best));
+                parked[name] = new[] { best, wanted[name] };
             }
+            foreach (var name in bumped)
+            {
+                Pt best;
+                if (!NearestFree(wanted[name], taken, out best)) continue;
+                target[name] = best; taken.Add(Key(best));
+            }
+            foreach (var name in evicted)
+            {
+                Pt best;
+                if (!NearestFree(strayCell[name], taken, out best)) continue;
+                target[name] = best; taken.Add(Key(best));
+            }
+            if (bumped.Count + evicted.Count > 0)
+                Log.Write("collisions: " + evicted.Count + " icon(s) not in the layout stepped aside, " + bumped.Count + " wanted an already taken cell");
 
             var ids = new List<IntPtr>();
             var pts = new List<Native.POINT>();
