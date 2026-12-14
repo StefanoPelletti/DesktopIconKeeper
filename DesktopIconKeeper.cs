@@ -50,7 +50,7 @@ using Microsoft.Win32;
 static class Program
 {
     // Bump for every release; the release tag must be "v" + this (the release workflow checks it).
-    public const string Version = "1.0.0";
+    public const string Version = "1.0.1";
     public const string Repo = "StefanoPelletti/DesktopIconKeeper";
     public const string Title = "Desktop icons";
 
@@ -976,12 +976,21 @@ static class Transfer
         return items.Count;
     }
 
-    // Imported positions win over local ones; then the layout is applied.
+    // Imported positions win over local ones; then the layout is applied. A local entry is
+    // replaced when it has the same full path OR the same file name as an imported one: on
+    // another PC the app has usually saved the icons already under that PC's paths, and an exact
+    // path match would otherwise beat the imported position (it did, before 1.0.1).
     public static Result Import(string file)
     {
         var imported = Store.Parse(File.ReadAllLines(file, Encoding.UTF8));
         if (imported.Count == 0) throw new InvalidDataException("no icon positions in this file");
-        var merged = Store.Load() ?? new Dictionary<string, Pt>(StringComparer.OrdinalIgnoreCase);
+        var importedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var k in imported.Keys) importedFiles.Add(Store.FileOf(k));
+        var merged = new Dictionary<string, Pt>(StringComparer.OrdinalIgnoreCase);
+        var local = Store.Load();
+        if (local != null)
+            foreach (var kv in local)
+                if (!importedFiles.Contains(Store.FileOf(kv.Key))) merged[kv.Key] = kv.Value;
         foreach (var kv in imported) merged[kv.Key] = kv.Value;
         Store.Write(Store.PathName, merged, "# saved: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " (import)");
         var res = new Result { Icons = imported.Count };
