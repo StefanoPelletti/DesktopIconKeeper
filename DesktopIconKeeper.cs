@@ -20,6 +20,8 @@
 //         DesktopIconKeeper.exe --version        print the version
 //         DesktopIconKeeper.exe --check-update   print the latest version on GitHub
 //         DesktopIconKeeper.exe --update         install the latest version (a running copy restarts into it)
+//         DesktopIconKeeper.exe --probe          print the grid check and every icon's pixel position and cell
+//         DesktopIconKeeper.exe --selftest       check the grid logic on made-up desktops at 100%-300% scaling
 //
 // Updates come from the GitHub releases of Program.Repo: the tray menu checks once a day (can be
 // turned off) and on demand; the new exe is checked against its SHA-256 and swapped in place.
@@ -50,7 +52,7 @@ using Microsoft.Win32;
 static class Program
 {
     // Bump for every release; the release tag must be "v" + this (the release workflow checks it).
-    public const string Version = "1.0.2";
+    public const string Version = "1.1.0";
     public const string Repo = "StefanoPelletti/DesktopIconKeeper";
     public const string Title = "Desktop icons";
 
@@ -114,15 +116,17 @@ static class Cli
             Console.WriteLine(r.Summary());
             return 0;
         }
+        if (cmd == "--probe") return DesktopView.Probe();
+        if (cmd == "--selftest") return Grid.SelfTest();
         string fp = Screens.Fingerprint();
         Console.WriteLine("setup:  " + fp);
         Console.WriteLine("file:   " + Store.PathName);
         using (var d = DesktopView.Open())
         {
-            if (d == null) { Console.WriteLine("desktop view not available"); return 1; }
+            if (d == null) { Console.WriteLine(DesktopView.LastProblem != null ? "grid not trusted now: " + DesktopView.LastProblem : "desktop view not available"); return 1; }
             var now = d.Read();
             Console.WriteLine("icons:  " + now.Count + (d.AutoArrange ? "  (WARNING: Auto arrange is ON; restore cannot work)" : ""));
-            Console.WriteLine("grid:   cells of " + d.Spacing.X + "x" + d.Spacing.Y + " px from the main screen's top-left; positions below are column,row");
+            Console.WriteLine("grid:   cells of " + d.Spacing.X + "x" + d.Spacing.Y + " px from the main screen's top-left; positions below are column,row (" + d.GridNote + ")");
             var saved = Store.Load();
             if (cmd == "--status")
             {
@@ -146,7 +150,7 @@ static class Cli
                 return 0;
             }
         }
-        Console.WriteLine("unknown command; use --status, --save, --restore, --export, --import, --version, --check-update or --update");
+        Console.WriteLine("unknown command; use --status, --save, --restore, --export, --import, --version, --check-update, --update, --probe or --selftest");
         return 1;
     }
 }
@@ -839,7 +843,17 @@ static class Screens
     // WorkAreas = every screen's work area (minus taskbar), in the same coordinates.
     public static Pt Origin() { Pt o; WorkAreas(out o); return o; }
 
-    public static List<Native.RECT> WorkAreas(out Pt origin)
+    public static List<Native.RECT> WorkAreas(out Pt origin) { Native.RECT m; return WorkAreas(out origin, out m); }
+
+    // Scaling of the main screen (96 = 100%, 192 = 200%).
+    public static int MainDpi()
+    {
+        IntPtr h = Native.MonitorFromPoint(new Native.POINT(), 1 /* MONITOR_DEFAULTTOPRIMARY */);
+        uint dx, dy;
+        return Native.GetDpiForMonitor(h, 0, out dx, out dy) == 0 ? (int)dx : 96;
+    }
+
+    public static List<Native.RECT> WorkAreas(out Pt origin, out Native.RECT main)
     {
         var all = new List<Native.MONITORINFOEX>();
         Native.MonitorEnumProc cb = delegate(IntPtr h, IntPtr hdc, ref Native.RECT r, IntPtr data)
@@ -854,13 +868,14 @@ static class Screens
         int left = int.MaxValue, top = int.MaxValue;
         foreach (var mi in all) { left = Math.Min(left, mi.rcMonitor.Left); top = Math.Min(top, mi.rcMonitor.Top); }
         origin = new Pt(0, 0);
+        main = new Native.RECT();
         var areas = new List<Native.RECT>();
         foreach (var mi in all)
         {
             var w = mi.rcWork;
             var r = new Native.RECT { Left = w.Left - left, Top = w.Top - top, Right = w.Right - left, Bottom = w.Bottom - top };
             areas.Add(r);
-            if ((mi.dwFlags & 1) != 0) origin = new Pt(r.Left, r.Top); // MONITORINFOF_PRIMARY
+            if ((mi.dwFlags & 1) != 0) { origin = new Pt(r.Left, r.Top); main = r; } // MONITORINFOF_PRIMARY
         }
         return areas;
     }
@@ -996,7 +1011,7 @@ static class Transfer
         var res = new Result { Icons = imported.Count };
         using (var d = DesktopView.Open())
         {
-            if (d == null) throw new InvalidOperationException("desktop not available");
+            if (d == null) throw new InvalidOperationException(DesktopView.LastProblem != null ? "the desktop grid can't be trusted right now (" + DesktopView.LastProblem + "); the layout was saved and is applied once it can" : "desktop not available");
             // Place by the imported entries only: this PC's other icons then count as "not in the
             // layout" and step aside when they stand in an imported cell (the import wins).
             res.Moved = d.Apply(imported);
@@ -1027,6 +1042,237 @@ static class Log
 }
 
 // --- The desktop's folder view (same interfaces Explorer uses for icon positions) ---------
+
+// --- Explorer's icon grid -----------------------------------------------------------------
+//
+// Cells must be measured on the grid Explorer really uses, or icons get placed on the wrong
+// spots and the layout is saved squashed or stretched. IFolderView.GetSpacing is not reliable
+// for that: after a scaling change on the same screen (seen: the laptop panel going 150% ->
+// 200%) it kept reporting the old cell size while Explorer laid the icons out on the new, bigger
+// grid. So the cell size is checked against the icons themselves: with "Align icons to grid"
+// they all sit at the same offset inside their cells. Cell sizes that checked out are remembered
+// per scaling (grid.txt in the data folder) and used to predict the right size when GetSpacing
+// is off, including scalings not seen yet (cells grow in proportion to the scaling).
+
+static class Grid
+{
+    public struct Result { public Pt Spacing, Margin; public bool Ok; public string Note; }
+
+    const int Tol = 2;            // px an icon may be off its cell's usual spot
+    const double MinAgree = 0.9;  // share of icons that must sit on the grid
+    const int MinIcons = 3;       // fewer icons on the main screen can't show a wrong grid
+
+    static Dictionary<int, Pt> learned; // main-screen dpi -> cell size that matched the icons
+    static bool dryRun;                 // self-test: learn in memory only
+    static string FilePath { get { return System.IO.Path.Combine(Store.Dir, "grid.txt"); } }
+
+    static Dictionary<int, Pt> Learned()
+    {
+        if (learned != null) return learned;
+        learned = new Dictionary<int, Pt>();
+        try
+        {
+            if (File.Exists(FilePath))
+                foreach (var line in File.ReadAllLines(FilePath))
+                {
+                    var f = line.Split('\t');
+                    int d, x, y;
+                    if (f.Length >= 3 && int.TryParse(f[0], out d) && int.TryParse(f[1], out x) && int.TryParse(f[2], out y) && d > 0 && x >= 16 && y >= 16)
+                        learned[d] = new Pt(x, y);
+                }
+        }
+        catch (IOException) { }
+        return learned;
+    }
+
+    static void Learn(int dpi, Pt s)
+    {
+        var l = Learned();
+        Pt old;
+        if (l.TryGetValue(dpi, out old) && old.X == s.X && old.Y == s.Y) return;
+        l[dpi] = s;
+        if (dryRun) return;
+        try
+        {
+            Directory.CreateDirectory(Store.Dir);
+            var sb = new StringBuilder("# DesktopIconKeeper: desktop grid cell size seen per main-screen scaling: dpi<TAB>width<TAB>height (96 dpi = 100%)\r\n");
+            var keys = new List<int>(l.Keys); keys.Sort();
+            foreach (var k in keys) sb.Append(k).Append('\t').Append(l[k].X).Append('\t').Append(l[k].Y).Append("\r\n");
+            File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    public static string Describe()
+    {
+        var l = Learned();
+        if (l.Count == 0) return "none yet";
+        var keys = new List<int>(l.Keys); keys.Sort();
+        var parts = new List<string>();
+        foreach (var k in keys) parts.Add(k + " dpi: " + l[k].X + "x" + l[k].Y);
+        return string.Join(", ", parts.ToArray());
+    }
+
+    static int Mod(int a, int b) { int m = a % b; return m < 0 ? m + b : m; }
+
+    // How many of `vals` sit at one common offset (within Tol) modulo `step`, and that offset.
+    static int Agree(List<int> vals, int step, out int offset)
+    {
+        offset = 0;
+        int best = -1;
+        var res = new List<int>(vals.Count);
+        foreach (var v in vals) res.Add(Mod(v, step));
+        foreach (var r in res)
+        {
+            int n = 0;
+            foreach (var q in res) { int d = Math.Abs(q - r); if (Math.Min(d, step - d) <= Tol) n++; }
+            if (n > best) { best = n; offset = r; }
+        }
+        return Math.Max(best, 0);
+    }
+
+    // Best step within +-3 px of `guess` for one axis; returns the share of icons on it.
+    static double Fit(List<int> vals, int guess, out int step, out int offset)
+    {
+        step = guess; offset = 0;
+        int bestN = -1, bestDist = int.MaxValue;
+        for (int s = Math.Max(16, guess - 3); s <= guess + 3; s++)
+        {
+            int off, n = Agree(vals, s, out off);
+            int dist = Math.Abs(s - guess);
+            if (n > bestN || (n == bestN && dist < bestDist)) { bestN = n; bestDist = dist; step = s; offset = off; }
+        }
+        return vals.Count == 0 ? 1 : (double)bestN / vals.Count;
+    }
+
+    public static Result Pick(List<Native.POINT> icons, Pt origin, Pt reported, int dpi)
+    {
+        var xs = new List<int>(); var ys = new List<int>();
+        foreach (var p in icons) { xs.Add(p.X - origin.X); ys.Add(p.Y - origin.Y); }
+
+        // Candidates, most trusted first: the size seen at this scaling, the size seen at another
+        // scaling scaled to this one, then what Explorer reports. When several fit (icons that all
+        // sit on every other column fit a doubled cell too), the first one wins.
+        var cands = new List<KeyValuePair<string, Pt>>();
+        var l = Learned();
+        Pt same;
+        if (l.TryGetValue(dpi, out same)) cands.Add(new KeyValuePair<string, Pt>("seen before at " + dpi + " dpi", same));
+        var others = new List<int>(l.Keys);
+        others.Sort(delegate(int a, int b) { return Math.Abs(a - dpi).CompareTo(Math.Abs(b - dpi)); });
+        foreach (var d in others)
+            if (d != dpi)
+                cands.Add(new KeyValuePair<string, Pt>("scaled from " + d + " dpi", new Pt((int)Math.Round(l[d].X * (double)dpi / d), (int)Math.Round(l[d].Y * (double)dpi / d))));
+        cands.Add(new KeyValuePair<string, Pt>("reported by Explorer", reported));
+
+        var r = new Result();
+        if (icons.Count < MinIcons)
+        {
+            // Nothing to check against: Explorer's word, or what was seen at this scaling.
+            r.Spacing = l.ContainsKey(dpi) ? same : reported;
+            r.Margin = new Pt(r.Spacing.X / 10, 2);
+            if (icons.Count > 0) { int ox, oy; Agree(xs, r.Spacing.X, out ox); Agree(ys, r.Spacing.Y, out oy); r.Margin = new Pt(ox, oy); }
+            r.Ok = true;
+            r.Note = "cells " + r.Spacing.X + "x" + r.Spacing.Y + " at " + dpi + " dpi (too few icons on the main screen to check)";
+            Normalize(ref r);
+            return r;
+        }
+
+        double bestScore = -1; string bestWhy = null;
+        foreach (var c in cands)
+        {
+            int sx, sy, ox, oy;
+            double fx = Fit(xs, c.Value.X, out sx, out ox), fy = Fit(ys, c.Value.Y, out sy, out oy);
+            double score = Math.Min(fx, fy);
+            if (score >= MinAgree) { r.Spacing = new Pt(sx, sy); r.Margin = new Pt(ox, oy); r.Ok = true; bestWhy = c.Key; break; }
+            if (score > bestScore) { bestScore = score; r.Spacing = new Pt(sx, sy); r.Margin = new Pt(ox, oy); bestWhy = c.Key; }
+        }
+        if (r.Ok)
+        {
+            Learn(dpi, r.Spacing);
+            r.Note = "cells " + r.Spacing.X + "x" + r.Spacing.Y + " at " + dpi + " dpi (" + bestWhy
+                + (reported.X == r.Spacing.X && reported.Y == r.Spacing.Y ? "" : "; Explorer reports " + reported.X + "x" + reported.Y) + ")";
+        }
+        else
+            r.Note = "icons don't sit on any known grid at " + dpi + " dpi (Explorer reports cells of " + reported.X + "x" + reported.Y
+                + ", best fit " + (int)(bestScore * 100) + "% of " + icons.Count + " icons); waiting";
+        Normalize(ref r);
+        return r;
+    }
+
+    static void Normalize(ref Result r)
+    {
+        if (r.Margin.X > r.Spacing.X / 2) r.Margin.X -= r.Spacing.X; // keep rounding stable for icons wider than half a cell
+        if (r.Margin.Y > r.Spacing.Y / 2) r.Margin.Y -= r.Spacing.Y;
+    }
+
+    // --selftest: synthetic desktops at several scalings, with Explorer reporting a stale size.
+    public static int SelfTest()
+    {
+        int fails = 0;
+        // Cells of the user's layout: every other column, rows 1..5.
+        var cells = new List<Pt>();
+        foreach (int c in new[] { 0, 2, 4, 6, 8, 10, 12, 14 }) foreach (int row in new[] { 1, 2, 3 }) cells.Add(new Pt(c, row));
+        cells.Add(new Pt(0, 0)); cells.Add(new Pt(2, 4)); cells.Add(new Pt(12, 5));
+        Func<int, Pt> cellAt = d => new Pt((int)Math.Round(76.7 * d / 96), (int)Math.Round(98.0 * d / 96)); // Explorer's real cell size
+        Func<Pt, int, List<Native.POINT>> place = (s, d) =>
+        {
+            var l = new List<Native.POINT>();
+            foreach (var c in cells) l.Add(new Native.POINT { X = 21 * d / 144 + c.X * s.X, Y = 1 + c.Y * s.Y });
+            return l;
+        };
+        learned = new Dictionary<int, Pt>(); // in memory only
+        dryRun = true;
+        Action<string, bool> check = (what, ok) => { Console.WriteLine((ok ? "ok    " : "FAIL  ") + what); if (!ok) fails++; };
+        try
+        {
+            // 1. fresh start at 150%, Explorer right -> learned
+            var s144 = cellAt(144);
+            var r = Pick(place(s144, 144), new Pt(0, 0), s144, 144);
+            check("150%, Explorer right: " + r.Note, r.Ok && r.Spacing.X == s144.X && r.Spacing.Y == s144.Y);
+            // 2. switch to 200%, Explorer still reports the 150% size (the bug seen on the laptop)
+            var s192 = cellAt(192);
+            r = Pick(place(s192, 192), new Pt(0, 0), s144, 192);
+            check("200%, Explorer stale at 150%: " + r.Note, r.Ok && r.Spacing.X == s192.X && r.Spacing.Y == s192.Y);
+            // 3. 100%, Explorer stale; 100% is exactly half of 200% (every-other-column icons also fit a doubled cell)
+            var s96 = cellAt(96);
+            r = Pick(place(s96, 96), new Pt(0, 0), s192, 96);
+            check("100%, Explorer stale at 200%: " + r.Note, r.Ok && r.Spacing.X == s96.X && r.Spacing.Y == s96.Y);
+            // 4. back to 200%, Explorer stale at 100% (a doubled cell): must not halve the layout
+            r = Pick(place(s192, 192), new Pt(0, 0), s96, 192);
+            check("200%, Explorer stale at 100%: " + r.Note, r.Ok && r.Spacing.X == s192.X && r.Spacing.Y == s192.Y);
+            // 5. 125%, never seen, Explorer stale at 200%: predicted by scaling
+            var s120 = cellAt(120);
+            r = Pick(place(s120, 120), new Pt(0, 0), s192, 120);
+            check("125% (new), Explorer stale: " + r.Note, r.Ok && r.Spacing.X == s120.X && r.Spacing.Y == s120.Y);
+            // 6. icons mid-way (not on any grid): refuse
+            var mess = place(s192, 192); for (int i = 0; i < mess.Count; i += 2) mess[i] = new Native.POINT { X = mess[i].X + 37, Y = mess[i].Y + 51 };
+            r = Pick(mess, new Pt(0, 0), s192, 192);
+            check("icons off the grid: " + r.Note, !r.Ok);
+            // 7. cells read back match the layout at every scaling
+            foreach (int d in new[] { 96, 120, 144, 168, 192, 240, 288 })
+            {
+                var s = cellAt(d);
+                r = Pick(place(s, d), new Pt(0, 0), s144, d);
+                bool same = r.Ok;
+                var pts = place(s, d);
+                for (int i = 0; i < pts.Count && same; i++)
+                {
+                    int cx = (int)Math.Floor((pts[i].X - r.Margin.X + r.Spacing.X / 2.0) / r.Spacing.X), cy = (int)Math.Floor((pts[i].Y - r.Margin.Y + r.Spacing.Y / 2.0) / r.Spacing.Y);
+                    same = cx == cells[i].X && cy == cells[i].Y;
+                }
+                check(d + " dpi round trip, Explorer stale at 150%: " + r.Note, same);
+            }
+        }
+        finally
+        {
+            learned = null; // reload the real file next time; the test never wrote it
+            dryRun = false;
+        }
+        Console.WriteLine(fails == 0 ? "all passed" : fails + " failed");
+        return fails == 0 ? 0 : 1;
+    }
+}
 
 sealed class DesktopView : IDisposable
 {
@@ -1081,29 +1327,53 @@ sealed class DesktopView : IDisposable
         return false;
     }
 
+    // The cell size comes from Grid.Pick: GetSpacing, checked against where the icons really sit.
+    public bool GridOk;
+    public string GridNote;
+
     void InitGrid(Dictionary<string, IntPtr> pidls)
     {
         Native.POINT sp;
         if (view.GetSpacing(out sp) != 0 || sp.X < 16 || sp.Y < 16) { sp.X = 100; sp.Y = 100; }
-        Spacing = new Pt(sp.X, sp.Y);
-        areas = Screens.WorkAreas(out origin);
-        // Margin = the most common offset of icons inside their cells (all icons share it when snapped).
-        var votes = new Dictionary<long, int>();
+        Native.RECT main;
+        areas = Screens.WorkAreas(out origin, out main);
+        var onMain = new List<Native.POINT>();
         foreach (var p in pidls.Values)
         {
             Native.POINT q;
             if (view.GetItemPosition(p, out q) != 0) continue;
-            long k = ((long)Mod(q.X - origin.X, Spacing.X) << 32) | (uint)Mod(q.Y - origin.Y, Spacing.Y);
-            int n; votes.TryGetValue(k, out n); votes[k] = n + 1;
+            if (q.X >= main.Left && q.X < main.Right && q.Y >= main.Top && q.Y < main.Bottom) onMain.Add(q);
         }
-        long best = -1; int bestN = 0;
-        foreach (var kv in votes) if (kv.Value > bestN) { best = kv.Key; bestN = kv.Value; }
-        margin = best < 0 ? new Pt(Spacing.X / 10, 2) : new Pt((int)(best >> 32), (int)(best & 0xFFFFFFFF));
-        if (margin.X > Spacing.X / 2) margin.X -= Spacing.X; // keep rounding stable for icons wider than half a cell
-        if (margin.Y > Spacing.Y / 2) margin.Y -= Spacing.Y;
+        var g = Grid.Pick(onMain, origin, new Pt(sp.X, sp.Y), Screens.MainDpi());
+        Spacing = g.Spacing;
+        margin = g.Margin;
+        GridOk = g.Ok;
+        GridNote = g.Note;
     }
 
-    public static DesktopView Open()
+    // Null when Explorer's desktop isn't available, or when its grid can't be trusted right now
+    // (callers then wait and try again, so nothing is placed or saved on a wrong grid).
+    public static string LastProblem;
+    static string loggedProblem;
+
+    public static DesktopView Open() { return Open(false); }
+
+    public static DesktopView Open(bool evenIfGridUnsure)
+    {
+        var d = OpenView();
+        if (d == null || d.GridOk || evenIfGridUnsure)
+        {
+            if (d != null && d.GridOk && loggedProblem != null) { Log.Write("grid OK again: " + d.GridNote); loggedProblem = null; }
+            LastProblem = null;
+            return d;
+        }
+        LastProblem = d.GridNote;
+        if (loggedProblem != d.GridNote) { Log.Write("not placing or saving: " + d.GridNote); loggedProblem = d.GridNote; }
+        d.Dispose();
+        return null;
+    }
+
+    static DesktopView OpenView()
     {
         object sw = null, disp = null, shellView = null, fld = null;
         try
@@ -1140,6 +1410,35 @@ sealed class DesktopView : IDisposable
             if (disp != null) Marshal.ReleaseComObject(disp);
             if (sw != null) Marshal.ReleaseComObject(sw);
         }
+    }
+
+    // Diagnostics: what Explorer reports about its grid and where the icons sit in raw pixels.
+    public static int Probe()
+    {
+        Console.WriteLine("setup:   " + Screens.Fingerprint());
+        using (var d = Open(true))
+        {
+            if (d == null) { Console.WriteLine("desktop view not available"); return 1; }
+            Console.WriteLine("dpi:     main screen " + Screens.MainDpi() + "; learned cells " + Grid.Describe());
+            Console.WriteLine("check:   " + (d.GridOk ? "OK" : "NOT OK") + " - " + d.GridNote);
+            Native.POINT sp, dsp;
+            int h1 = d.view.GetSpacing(out sp), h2 = d.view.GetDefaultSpacing(out dsp);
+            Console.WriteLine("spacing: GetSpacing " + sp.X + "x" + sp.Y + " (hr " + h1 + "), GetDefaultSpacing " + dsp.X + "x" + dsp.Y + " (hr " + h2 + ")");
+            Console.WriteLine("grid:    used " + d.Spacing.X + "x" + d.Spacing.Y + ", origin " + d.origin.X + "," + d.origin.Y + ", margin " + d.margin.X + "," + d.margin.Y);
+            var pidls = d.Pidls();
+            try
+            {
+                foreach (var kv in pidls)
+                {
+                    Native.POINT q;
+                    if (d.view.GetItemPosition(kv.Value, out q) != 0) continue;
+                    Pt c = d.ToCell(q);
+                    Console.WriteLine(string.Format("  px {0,5},{1,5}  cell {2,3},{3,3}  {4}", q.X, q.Y, c.X, c.Y, Path.GetFileName(kv.Key)));
+                }
+            }
+            finally { Free(pidls); }
+        }
+        return 0;
     }
 
     public bool AutoArrange { get { return view.GetAutoArrange() == 0; } }
@@ -1393,7 +1692,7 @@ interface IFolderView
     void _Items(); void _GetSelectionMarkedItem(); void _GetFocusedItem();
     [PreserveSig] int GetItemPosition(IntPtr pidl, out Native.POINT ppt);
     [PreserveSig] int GetSpacing(out Native.POINT ppt);
-    void _GetDefaultSpacing();
+    [PreserveSig] int GetDefaultSpacing(out Native.POINT ppt);
     [PreserveSig] int GetAutoArrange();
     void _SelectItem();
     [PreserveSig] int SelectAndPositionItems(uint cidl,
@@ -1437,6 +1736,7 @@ static class Native
     [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX mi);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "EnumDisplayDevicesW")] public static extern bool EnumDisplayDevices(string device, uint devNum, ref DISPLAY_DEVICE dd, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hMonitor, int type, out uint dpiX, out uint dpiY);
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, EntryPoint = "StrRetToBufW")] public static extern int StrRetToBuf(IntPtr pstr, IntPtr pidl, StringBuilder buf, uint cch);
     [DllImport("kernel32.dll")] public static extern bool AttachConsole(int pid);

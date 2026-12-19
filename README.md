@@ -12,7 +12,7 @@ and puts the icons back after each switch.
    The tray icon (2x2 tiles) appears by the clock, maybe under the ^ overflow.
 3. Right-click it -> **Start with Windows**.
 
-Turn **Auto arrange icons** off on the desktop (right-click the desktop -> View). Align to grid is fine.
+On the desktop (right-click the desktop -> View): **Auto arrange icons** off, **Align icons to grid** on.
 
 It needs only the .NET Framework 4.x that is part of every Windows 10/11. The exe isn't signed, so
 SmartScreen may ask the first time (More info -> Run anyway) and some antivirus products may be wary of it.
@@ -34,7 +34,11 @@ restarts into the new version).
 
 - **Grid cells, not pixels:** positions are stored as column,row of Explorer's icon grid, counted
   from the top-left of the main screen. The same cells give the same arrangement at any resolution
-  or scaling. Negative cells belong to a screen above or left of the main one.
+  or scaling (100%, 150%, 200%, ...). Negative cells belong to a screen above or left of the main one.
+- **Checked grid:** the cell size Explorer reports can lag behind a scaling change (it kept the old
+  size after 150% -> 200% on the same screen), so the app checks it against where the icons actually
+  sit. Sizes that check out are remembered per scaling and scaled for new ones. While no size fits
+  (Windows mid-change), it neither moves nor saves anything; it waits.
 - **Saving:** every 2 s it reads the icon positions and saves them once two reads in a row agree
   and the screens didn't change in between.
 - **Switching:** a screen change, resume from sleep or unlock pauses saving. Once the screens have
@@ -54,8 +58,8 @@ Open log, Open data folder, Start with Windows, Check for updates, Check for upd
 
 ## Data
 
-`DesktopIconKeeper-data\` next to the exe: `layout.txt` (`column<TAB>row<TAB>item` lines) and
-`keeper.log`. A build run from this repo's `bin\` uses `local\` instead.
+`DesktopIconKeeper-data\` next to the exe: `layout.txt` (`column<TAB>row<TAB>item` lines),
+`grid.txt` (cell size seen per scaling) and `keeper.log`. A build run from this repo's `bin\` uses `local\` instead.
 
 ## Command line
 
@@ -63,7 +67,11 @@ Open log, Open data folder, Start with Windows, Check for updates, Check for upd
 DesktopIconKeeper.exe --status | --save | --restore
 DesktopIconKeeper.exe --export <file> | --import <file>
 DesktopIconKeeper.exe --version | --check-update | --update
+DesktopIconKeeper.exe --probe | --selftest
 ```
+
+`--probe` shows the grid check and each icon's pixel position and cell; `--selftest` runs the grid
+check on made-up desktops at 100%-300% scaling.
 
 From PowerShell use `Start-Process .\DesktopIconKeeper.exe -ArgumentList --status -Wait -NoNewWindow`
 so the output shows.
